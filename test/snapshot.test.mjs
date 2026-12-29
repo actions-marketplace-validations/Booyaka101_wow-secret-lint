@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { readFile } from 'node:fs/promises';
-import { extractFile, buildIndex, loadSnapshot, SNAPSHOT_PATH, isConditionalKey } from '../src/apidata.mjs';
+import { extractFile, buildIndex, loadSnapshot, SNAPSHOT_PATH, isConditionalKey, parseBuildMessage } from '../src/apidata.mjs';
 
 // The exact UnitHealth entry as it appears in
 // Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitDocumentation.lua on the live branch.
@@ -125,6 +125,171 @@ describe('snapshot parser', () => {
   });
 });
 
+// One aspect-checking and one protected method, exactly as they appear in
+// SimpleAnimGroupAPIDocumentation.lua and FrameAPICooldownDocumentation.lua at 12.1.5.
+const WIDGET_DOC = `
+local SimpleAnimGroupAPI =
+{
+	Name = "SimpleAnimGroupAPI",
+	Type = "ScriptObject",
+
+	Functions =
+	{
+		{
+			Name = "IsPlaying",
+			Type = "Function",
+			ChecksForbiddenAspects = { { Argument = "self", Aspect = Enum.ForbiddenAspect.QueryAnimationProgress } },
+
+			Returns =
+			{
+				{ Name = "isPlaying", Type = "bool", Nilable = false },
+			},
+		},
+		{
+			Name = "SetParent",
+			Type = "Function",
+			ChecksForbiddenAspects = { { Argument = "parent", Aspect = Enum.ForbiddenAspect.AddAnimations } },
+
+			Arguments =
+			{
+				{ Name = "parent", Type = "SimpleAnimGroup", Nilable = false },
+				{ Name = "order", Type = "number", Nilable = true },
+			},
+		},
+		{
+			Name = "SetCooldown",
+			Type = "Function",
+			IsProtectedFunction = true,
+
+			Arguments =
+			{
+				{ Name = "start", Type = "Seconds", Nilable = false },
+			},
+		},
+	},
+};
+
+APIDocumentation:AddDocumentationTable(SimpleAnimGroupAPI);
+`;
+
+describe('12.1.5 widget markers', () => {
+  it('reads ChecksForbiddenAspects and resolves the argument position', () => {
+    const { functions } = extractFile(WIDGET_DOC, 'SimpleAnimGroupAPIDocumentation.lua');
+    const playing = functions.find((f) => f.name === 'IsPlaying');
+    expect(playing.aspects).toEqual([{ aspect: 'QueryAnimationProgress', argument: 'self' }]);
+    const parent = functions.find((f) => f.name === 'SetParent');
+    expect(parent.aspects).toEqual([{ aspect: 'AddAnimations', argument: 'parent', index: 0 }]);
+  });
+
+  it('reads IsProtectedFunction', () => {
+    const { functions } = extractFile(WIDGET_DOC, 'SimpleAnimGroupAPIDocumentation.lua');
+    expect(functions.find((f) => f.name === 'SetCooldown').protectedFunction).toBe(true);
+    expect(functions.find((f) => f.name === 'IsPlaying').protectedFunction).toBe(false);
+  });
+
+  it('keys them by system, because method names collide across widget types', () => {
+    const index = buildIndex([extractFile(WIDGET_DOC, 'SimpleAnimGroupAPIDocumentation.lua')]);
+    expect(index.widgets.SimpleAnimGroupAPI.IsPlaying.aspects[0].aspect).toBe('QueryAnimationProgress');
+    expect(index.widgets.SimpleAnimGroupAPI.SetCooldown.protected).toBe(true);
+    expect(index.widgets.SimpleAnimGroupAPI.SetParent.protected).toBeUndefined();
+  });
+
+  it('reads the patch and build out of the mirror commit message', () => {
+    expect(parseBuildMessage('12.1.5 (69594)')).toEqual({ patch: '12.1.5', build: 69594 });
+    expect(parseBuildMessage('12.1.0 (69587)\n\nmore text')).toEqual({ patch: '12.1.0', build: 69587 });
+    expect(parseBuildMessage('no build here')).toEqual({ patch: null, build: null });
+    expect(parseBuildMessage(undefined)).toEqual({ patch: null, build: null });
+  });
+});
+
+// The shape of IntlDocumentation.lua at 12.1.5 build 69952, cut down. A function names its
+// precondition with `Name = true`; the definition may sit in another file entirely.
+const INTL_DOC = `
+local Intl =
+{
+	Name = "Intl",
+	Type = "System",
+	Namespace = "C_Intl",
+
+	Functions =
+	{
+		{
+			Name = "Transliterate",
+			Type = "Function",
+			MayReturnNothing = true,
+			TransliteratorAllowed = true,
+			SecretArguments = "AllowedWhenTainted",
+
+			Arguments =
+			{
+				{ Name = "text", Type = "cstring", Nilable = false },
+				{ Name = "transliteratorID", Type = "cstring", Nilable = false },
+			},
+		},
+		{
+			Name = "ToUpper",
+			Type = "Function",
+			SecretArguments = "AllowedWhenTainted",
+		},
+	},
+};
+
+APIDocumentation:AddDocumentationTable(Intl);
+`;
+
+const PREDICATES_DOC = `
+local IntlPredicates =
+{
+	Name = "IntlPredicates",
+	Type = "System",
+
+	Predicates =
+	{
+		{
+			Name = "TransliteratorAllowed",
+			Type = "Precondition",
+			FailureMode = "ReturnNothing",
+			Documentation = { "Prevents Remove and Null transliterators when used with secret text arguments." },
+		},
+		{
+			Name = "SecretWhenSomething",
+			Type = "Secret",
+		},
+	},
+};
+
+APIDocumentation:AddDocumentationTable(IntlPredicates);
+`;
+
+describe('preconditions', () => {
+  it('reads Precondition predicates and skips the other predicate types', () => {
+    const { preconditions } = extractFile(PREDICATES_DOC, 'IntlPredicatesDocumentation.lua');
+    expect(preconditions).toEqual([
+      {
+        name: 'TransliteratorAllowed',
+        failureMode: 'ReturnNothing',
+        documentation: 'Prevents Remove and Null transliterators when used with secret text arguments.',
+      },
+    ]);
+  });
+
+  it('matches a function to a precondition defined in another file', () => {
+    const index = buildIndex([
+      extractFile(INTL_DOC, 'IntlDocumentation.lua'),
+      extractFile(PREDICATES_DOC, 'IntlPredicatesDocumentation.lua'),
+    ]);
+    expect(index.functions['C_Intl.Transliterate'].preconditions).toEqual(['TransliteratorAllowed']);
+    expect(index.functions['C_Intl.Transliterate'].secretArguments).toBe('AllowedWhenTainted');
+    expect(index.functions['C_Intl.ToUpper'].preconditions).toBeUndefined();
+    expect(index.preconditions.TransliteratorAllowed.failureMode).toBe('ReturnNothing');
+  });
+
+  it('ignores a true flag that names no precondition', () => {
+    const index = buildIndex([extractFile(INTL_DOC, 'IntlDocumentation.lua')]);
+    expect(index.functions['C_Intl.Transliterate'].preconditions).toBeUndefined();
+  });
+});
+
 describe('vendored snapshot', () => {
   it('is real Blizzard data with UnitHealth.secretReturns === true', async () => {
     const api = await loadSnapshot();
@@ -146,6 +311,59 @@ describe('vendored snapshot', () => {
     expect(api.functions['C_LFGList.GetSearchResultInfo'].conditional).toContain('SecretInChatMessagingLockdown');
     expect(api.structures.SpellCooldownInfo.fields.isEnabled.neverSecret).toBe(true);
     expect(api.structures.LfgSearchResultData.fields.activityIDs.neverSecret).toBeUndefined();
+  });
+
+  it('is the 12.1.7 documentation, with the markers the 12.1.5 and 12.1.7 rules read', async () => {
+    const api = await loadSnapshot();
+    expect(api.patch).toBe('12.1.7');
+    expect(api.build).toBeGreaterThanOrEqual(71319);
+    expect(api.widgets.SimpleAnimGroupAPI.IsPlaying.aspects).toContainEqual({
+      aspect: 'QueryAnimationProgress',
+      argument: 'self',
+    });
+    expect(api.widgets.SimpleAnimAPI.SetParent.aspects).toContainEqual({
+      aspect: 'AddAnimations',
+      argument: 'parent',
+      index: 0,
+    });
+    for (const name of ['Clear', 'SetCooldown', 'SetCooldownDuration', 'SetCooldownFromDurationObject', 'SetCooldownFromExpirationTime', 'SetCooldownUNIX']) {
+      expect(api.widgets.FrameAPICooldown[name].protected).toBe(true);
+    }
+  });
+
+  // Patch 12.1.7 narrowed C_Intl secret arguments to the seven case/normalization/formatting helpers.
+  it('carries the 12.1.7 C_Intl surface and its precondition', async () => {
+    const api = await loadSnapshot();
+    for (const allowed of ['ToUpper', 'ToLower', 'ToTitle', 'FoldCase', 'Normalize', 'FormatNumber', 'Transliterate']) {
+      expect(api.functions[`C_Intl.${allowed}`].secretArguments, allowed).toBe('AllowedWhenTainted');
+    }
+    for (const blocked of ['CompareStrings', 'IsNormalized', 'GetDisplayName', 'CreateLocaleContext']) {
+      expect(api.functions[`C_Intl.${blocked}`].secretArguments, blocked).toBe('AllowedWhenUntainted');
+    }
+    expect(api.functions['C_Intl.Transliterate'].preconditions).toEqual(['TransliteratorAllowed']);
+    expect(api.preconditions.TransliteratorAllowed).toEqual({
+      failureMode: 'ReturnNothing',
+      documentation: 'Prevents Remove and Null transliterators when used with secret text arguments.',
+    });
+  });
+
+  // No rule reads these yet; the snapshot carries them so one can.
+  it('carries the texture aspects build 69952 added', async () => {
+    const api = await loadSnapshot();
+    const texture = api.widgets.SimpleTextureBaseAPI;
+    for (const name of ['ClearSVG', 'SetColorTexture', 'SetSVG']) {
+      expect(texture[name].aspects, name).toEqual([{ aspect: 'SetTexture', argument: 'self' }]);
+    }
+    expect(texture.GetRotation.aspects).toEqual([{ aspect: 'QueryRotation', argument: 'self' }]);
+  });
+
+  it('carries the globals patch 12.1.5 added', async () => {
+    const api = await loadSnapshot();
+    for (const name of ['math.clamp', 'math.lerp', 'math.round', 'string.contains', 'string.startswith', 'table.contains', 'table.keys', 'CreateFrameWithOptions']) {
+      expect(api.functions[name], name).toBeDefined();
+    }
+    expect(api.functions['C_Weather.GetCurrentWeather']).toBeDefined();
+    expect(Object.keys(api.functions).filter((k) => k.startsWith('C_Intl.')).length).toBeGreaterThan(20);
   });
 
   it('is valid JSON on disk', async () => {

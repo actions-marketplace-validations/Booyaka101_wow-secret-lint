@@ -54,6 +54,15 @@ describe('forbidden operations', () => {
     expect(ids('local hp = UnitHealth("t")\nlocal v = scrubsecretvalues(hp)\n')).toEqual([]);
   });
 
+  // math.round and table.contains are indexed under their bare names too, and `round` is a
+  // common helper name. The file's own function is what the call reaches.
+  it('a function the file defines wins over a documented API of the same name', () => {
+    expect(ids('local function round(v) return v end\nlocal x = round(UnitHealth("t"))\n', { strict: true })).toEqual([]);
+    expect(ids('function contains(t, v) return false end\ncontains(UnitSpellTargetName("t"), "x")\n', { strict: true })).toEqual([]);
+    expect(ids('local function UnitHealth() return 1 end\nlocal hp = UnitHealth("t")\nlocal x = hp * 2\n')).toEqual([]);
+    expect(ids('local function round(v) return v + 0.5 end\nlocal x = round(UnitHealth("t"))\n')).toEqual(['WSL001@1']);
+  });
+
   it('WSL007 errors on a documented bool secret and stays silent on a documented non-bool', () => {
     const bool = run('local r = UnitInRange("t")\nif r then end\n', { strict: true }).findings;
     expect(bool.map((f) => [f.ruleId, f.severity])).toEqual([['WSL007', 'error']]);
@@ -68,9 +77,9 @@ describe('forbidden operations', () => {
     expect(ids('f:RegisterEvent("PLAYER_LOGIN")\n')).toEqual([]);
   });
 
-  it('WSL011 tostring on a secret', () => {
-    const f = run('local hp = UnitHealth("t")\nlocal s = tostring(hp)\n').findings;
-    expect(f.map((x) => [x.ruleId, x.severity])).toEqual([['WSL011', 'warning']]);
+  it('tostring on a secret is a sanctioned sink, not a finding (WSL011 retired by live confirmation)', () => {
+    const f = run('local hp = UnitHealth("t")\nlocal s = tostring(hp)\nprint(s)\n').findings;
+    expect(f).toEqual([]);
   });
 });
 
@@ -233,8 +242,8 @@ describe('rule filtering and failure handling', () => {
     expect(ids('local hp = UnitHealth("t")\nlocal x = hp * 2\n', { disable: ['WSL001'] })).toEqual([]);
   });
 
-  it('every rule id in the table is reachable from the fixtures or these tests', () => {
-    expect(RULE_IDS).toHaveLength(11);
+  it('the rule table lists 23 rules', () => {
+    expect(RULE_IDS).toHaveLength(23);
   });
 
   it('reports a parse error instead of throwing', () => {
@@ -245,7 +254,7 @@ describe('rule filtering and failure handling', () => {
   });
 
   it('handles an empty file', () => {
-    expect(run('')).toEqual({ findings: [], parseError: null });
+    expect(run('')).toEqual({ findings: [], exports: [], parseError: null });
   });
 
   it('handles a file that is only comments', () => {
@@ -264,5 +273,38 @@ describe('severity default', () => {
     const src = 'f:RegisterEvent("COMBAT_LOG_EVENT")' + String.fromCharCode(10);
     expect(run(src).findings.map((f) => f.severity)).toEqual(['error']);
     expect(run(src, { strict: true }).findings.map((f) => f.severity)).toEqual(['error']);
+  });
+
+  it('a pcall wrapper keeps the success boolean clean and taints only the payload positions', () => {
+    const src = [
+      'local function ev()',
+      '  local ok, data = pcall(C_CombatText.GetCurrentEventInfo)',
+      '  if ok then return true, data end',
+      '  return false',
+      'end',
+      'local ok, data = ev()',
+      'if not ok then return end',
+      'if #data > 0 then print("x") end',
+      '',
+    ].join('\n');
+    // WSL004 on line 8 only: the boolean test of ok on line 7 must stay silent.
+    expect(ids(src)).toEqual(['WSL004@8']);
+  });
+
+  it('tostring passes the secret marker through: comparing its output is WSL002', () => {
+    // The ClearCombatText 0.3.4 crash: text ~= "" errored in game because
+    // tostring(secret) still carries the marker.
+    const src = 'local hp = UnitHealth("t")\nlocal text = tostring(hp)\nif text ~= "" then print("x") end\n';
+    expect(ids(src)).toEqual(['WSL002@3']);
+  });
+
+  it('nil-checks on secrets stay unflagged: == nil and ~= nil are the documented pattern', () => {
+    const src = 'local hp = UnitHealth("t")\nif hp ~= nil then print("x") end\nif hp == nil then return end\n';
+    expect(ids(src)).toEqual([]);
+  });
+
+  it('SetText accepts secret-derived strings: display is a sanctioned sink', () => {
+    const src = 'local hp = UnitHealth("t")\nfs:SetText(tostring(hp))\n';
+    expect(ids(src)).toEqual([]);
   });
 });

@@ -10,6 +10,14 @@ inputs:
     description: 'Addon folder, .toc, or .lua file to lint. Accepts several, space separated.'
     required: false
     default: '.'
+  patch:
+    description: 'Patch surface to check: 12.1.7 (default), 12.1.5, 12.1, 12.0, or auto to read the addon .toc.'
+    required: false
+    default: '12.1.7'
+  baseline:
+    description: 'Path to a baseline recorded with --write-baseline; only findings not in it are reported.'
+    required: false
+    default: ''
   args:
     description: 'Extra CLI arguments, e.g. "--conditional=warn --disable=WSL011".'
     required: false
@@ -22,11 +30,9 @@ inputs:
 outputs:
   errors:
     description: 'Number of error-severity findings.'
-    value: ${{ steps.lint.outputs.errors }}
   warnings:
     description: 'Number of warning-severity findings.'
-    value: ${{ steps.lint.outputs.warnings }}
 
 runs:
-  using: 'node20'
+  using: 'node24'
   main: 'action/index.mjs'

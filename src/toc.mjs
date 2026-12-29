@@ -28,18 +28,42 @@ export function isClassicToc(tocPath) {
 }
 
 // Retail interface ids have six digits (120001). Every Classic flavour uses five (11507,
-// 40402, 50504), so the width is a reliable discriminator.
+// 40402, 50504), so the width tells them apart once Forever's ids are mapped.
 const RETAIL_INTERFACE = 100000;
+
+/** WoW Forever stamps its .toc files 1.60.x. Classic Era is 1.15.x, so 1.60 to 1.99 is Forever. */
+export function isForeverInterface(id) {
+  return id >= 16000 && id < 20000;
+}
+
+/**
+ * The retail Interface number an id behaves as. Forever runs the Mainline client with the
+ * 12.1.5 API, secret values included, so its ids read as 120105.
+ */
+export function mainlineInterface(id) {
+  return isForeverInterface(id) ? 120105 : id;
+}
+
+/**
+ * True when every Interface id the target declares is a Forever one. Retail's removals do
+ * not apply to such an addon, but they do to a .toc that also lists a retail id: that file
+ * loads on both clients, and the symbol really is gone on one of them.
+ */
+export function isForeverOnly(ids) {
+  const numbers = ids.map(Number).filter((n) => Number.isFinite(n));
+  return numbers.length > 0 && numbers.every(isForeverInterface);
+}
 
 /**
  * True when a parsed .toc can load on retail. A multi-flavour .toc counts as retail if any
- * of its Interface ids is a retail one. Packager tokens like `@toc-version-retail@` are not
- * numbers, so a .toc with no usable id is treated as retail rather than silently skipped.
+ * of its Interface ids is a retail one, Forever's included. Packager tokens like
+ * `@toc-version-retail@` are not numbers, so a .toc with no usable id is treated as retail
+ * rather than silently skipped.
  */
 export function isRetailToc(toc) {
   if (isClassicToc(toc.path)) return false;
   const ids = toc.interface.map(Number).filter((n) => Number.isFinite(n));
-  return ids.length ? ids.some((n) => n >= RETAIL_INTERFACE) : true;
+  return ids.length ? ids.some((n) => mainlineInterface(n) >= RETAIL_INTERFACE) : true;
 }
 
 /**
@@ -147,7 +171,8 @@ async function expandXml(absXml, seen, out, missing, label) {
 
 /**
  * Resolve a .toc's file list against the filesystem, following .xml script includes.
- * @returns {{ resolved: {relative, absolute}[], missing: string[] }}
+ * `xml` is every .xml actually visited, so callers can check the markup itself.
+ * @returns {{ resolved: {relative, absolute}[], missing: string[], xml: string[] }}
  */
 export async function resolveTocFiles(toc) {
   const root = dirname(toc.path);
@@ -180,7 +205,7 @@ export async function resolveTocFiles(toc) {
     for (const abs of fromXml) push(relative(root, abs).split('\\').join('/'), abs);
   }
 
-  return { resolved, missing };
+  return { resolved, missing, xml: [...seenXml] };
 }
 
 /** Recursively collect .lua files under a directory (fallback when there is no .toc). */
